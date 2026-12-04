@@ -50,11 +50,11 @@ def parse_entity(raw):
         raise ValueError("entities are mappings")
     if set(raw) - {"id", "role", "addr", "tls"}:
         raise ValueError("entity has unknown fields")
-    entity_id = _slug(raw.get("id"), 4, 23, "entity id")
+    entity_id = _slug(raw.get("id"), 4, 24, "entity id")
     role = raw.get("role")
-    if role not in ROLES + ("relay",):
+    if role not in ROLES:
         raise ValueError("role is not supported")
-    addr = _integer(raw.get("addr"), 0, MAX_ADDR + 1, "logical address")
+    addr = _integer(raw.get("addr"), 0, MAX_ADDR, "logical address")
     tls = raw.get("tls")
     if not isinstance(tls, bool):
         raise ValueError("tls must be a boolean")
@@ -79,6 +79,8 @@ def parse_message(raw):
     payload = raw.get("payload")
     if not isinstance(payload, str) or not 2 <= len(payload) <= MAX_PAYLOAD:
         raise ValueError("payloads carry two to one hundred twenty eight characters")
+    if len(payload) % 2:
+        raise ValueError("payloads carry an even number of characters")
     if any(char not in _HEX for char in payload):
         raise ValueError("payloads are lowercase hexadecimal")
     return {
@@ -114,7 +116,7 @@ def parse_policy(raw):
     require_tls = raw.get("require_tls")
     if not isinstance(require_tls, bool):
         raise ValueError("require tls must be a boolean")
-    max_payload = _integer(raw.get("max_payload"), 1, MAX_BYTES + 1, "payload ceiling")
+    max_payload = _integer(raw.get("max_payload"), 1, MAX_BYTES, "payload ceiling")
     return {"pairs": pairs, "require_tls": require_tls, "max_payload": max_payload}
 
 
@@ -129,12 +131,22 @@ def check_message(policy, entities, message):
         known[entity["id"]] = entity
     source = known.get(message["source"])
     target = known.get(message["target"])
+    unknown = source is None or target is None
     reasons = []
-    if source is None or target is None:
+    if unknown:
+        # An unknown entity fails the address, pair and tls checks at once.
         reasons.append("address")
-    if policy["require_tls"] and (source is not None and target is not None and source["tls"] and target["tls"]):
+    elif message["source_addr"] != source["addr"] or message["target_addr"] != target["addr"]:
+        reasons.append("address")
+    if unknown:
+        reasons.append("pair")
+    elif [message["source"], message["target"]] not in policy["pairs"]:
+        reasons.append("pair")
+    if unknown:
         reasons.append("tls")
-    if len(message["payload"]) > policy["max_payload"]:
+    elif policy["require_tls"] and (not source["tls"] or not target["tls"]):
+        reasons.append("tls")
+    if len(message["payload"]) // 2 > policy["max_payload"]:
         reasons.append("size")
     ordered = [reason for reason in REASONS if reason in reasons]
     return {"delivered": not ordered, "reasons": ordered, "bytes": len(message["payload"]) // 2}
@@ -168,7 +180,7 @@ def advance_filter(session, stage):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    if target != current + 1:
         raise ValueError("diagnostic walks advance one stage at a time")
     state = copy.deepcopy(session)
     if stage == "activated":
